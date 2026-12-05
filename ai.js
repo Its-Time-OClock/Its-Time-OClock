@@ -1,5 +1,102 @@
 const DEFAULT_TUNNEL_URL = "https://your-tunnel-id.trycloudflare.com";
 
+// false = only run the strict (second) pass when the first pass produced
+//         missing/broken JSON. Fast most of the time, strict when needed.
+// true  = ALWAYS run the strict second pass. Slower (~2x), but the final output
+//         is guaranteed to come from the schema-constrained pass.
+const ALWAYS_CONSTRAIN_PASS = false;
+
+// Extra tokens for thinking on top of the first pass.
+// overridden per room
+const DEFAULT_THINKING_BUDGET = 2048;
+
+const SAMPLERS = {
+  min_p: 0.05,
+  top_p: 0.98,
+  top_k: 100,
+  repetition_penalty: 1.10
+};
+
+// SCHEMA (pass 2)
+const GM_TURN_SCHEMA = {
+  name: "gm_turn_response",
+  strict: false,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["narrative"],
+    properties: {
+      narrative: {
+        type: "string",
+        description: "Exactly 5 sentences of narrative prose resolving the action."
+      },
+      playerUpdates: {
+        type: ["object", "null"],
+        description: "Map of client IDs to their status, inventory, and location state.",
+        additionalProperties: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            hpDelta: { type: ["integer", "null"] },
+            location: { type: ["string", "null"] },
+            statsDelta: {
+              type: ["object", "null"],
+              additionalProperties: false,
+              properties: {
+                str: { type: ["integer", "null"] },
+                int: { type: ["integer", "null"] },
+                dex: { type: ["integer", "null"] },
+                cha: { type: ["integer", "null"] }
+              }
+            },
+            inventoryAdds: {
+              type: ["object", "null"],
+              additionalProperties: {
+                type: "object",
+                additionalProperties: false,
+                required: ["name", "qty"],
+                properties: {
+                  name: { type: "string" },
+                  qty: { type: "integer" }
+                }
+              }
+            },
+            inventoryRemoves: {
+              type: ["object", "null"],
+              additionalProperties: {
+                type: "object",
+                additionalProperties: false,
+                required: ["qty"],
+                properties: {
+                  qty: { type: "integer" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
+const OUTPUT_FORMAT_HELP = `
+
+## Output Format
+After you finish thinking, reply with ONE JSON object and nothing else (no markdown fences, no commentary before or after).
+Shape:
+{
+  "narrative": "Exactly 5 sentences of narrative prose resolving the action.",
+  "playerUpdates": null, or an object whose keys are ACTOR IDs:
+    { "<ACTOR ID>": {
+        "hpDelta": integer or null,
+        "location": "<location KEY>" or null,
+        "statsDelta": { "str": integer|null, "int": integer|null, "dex": integer|null, "cha": integer|null } or null,
+        "inventoryAdds": { "<item id>": { "name": "string", "qty": integer } } or null,
+        "inventoryRemoves": { "<item id>": { "qty": integer } } or null
+    } }
+}
+Only include fields that actually change. Use the exact ACTOR ID values from the actions above as the keys of playerUpdates.`;
+
 function systemPrompt(worldSeed, locations, yesmanMode) {
   const locList = Object.entries(locations || {})
     .map(([id, l]) => {
@@ -111,118 +208,160 @@ ${rollSummary ? `## Roll Results\n${rollSummary}\nUse these to determine success
   ];
 }
 
+function appendToLastUser(messages, extra) {
+  const copy = messages.map(m => ({ ...m }));
+  for (let i = copy.length - 1; i >= 0; i--) {
+    if (copy[i].role === "user") {
+      copy[i].content += extra;
+      break;
+    }
+  }
+  return copy;
+}
+
+function splitThinking(rawContent, reasoningField) {
+  let content = rawContent || "";
+  let thought = reasoningField || "";
+
+  for (const m of content.matchAll(/<think>([\s\S]*?)(?:<\/think>|$)/gi)) {
+    thought += (thought ? "\n" : "") + m[1].trim();
+  }
+  content = content.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "");
+
+  const closeIdx = content.lastIndexOf("</think>");
+  if (closeIdx !== -1) {
+    const before = content.slice(0, closeIdx).trim();
+    if (before) thought += (thought ? "\n" : "") + before;
+    content = content.slice(closeIdx + "</think>".length);
+  }
+
+  return { content: content.trim(), thought: thought.trim() };
+}
+
+function extractJson(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNullish = (v) => v === null || v === undefined;
+const isNullOr = (v, test) => isNullish(v) || test(v);
+
+function validateTurn(r) {
+  if (!isPlainObject(r)) return false;
+  if (typeof r.narrative !== "string" || !r.narrative.trim()) return false;
+
+  const pu = r.playerUpdates;
+  if (isNullish(pu)) return true;
+  if (!isPlainObject(pu)) return false;
+
+  return Object.values(pu).every((u) => {
+    if (!isPlainObject(u)) return false;
+    if (!isNullOr(u.hpDelta, Number.isInteger)) return false;
+    if (!isNullOr(u.location, (v) => typeof v === "string")) return false;
+    if (!isNullOr(u.statsDelta, (s) =>
+      isPlainObject(s) && Object.values(s).every((x) => isNullish(x) || Number.isInteger(x))
+    )) return false;
+    if (!isNullOr(u.inventoryAdds, (m) =>
+      isPlainObject(m) && Object.values(m).every((i) =>
+        isPlainObject(i) && typeof i.name === "string" && Number.isInteger(i.qty)
+      )
+    )) return false;
+    if (!isNullOr(u.inventoryRemoves, (m) =>
+      isPlainObject(m) && Object.values(m).every((i) =>
+        isPlainObject(i) && Number.isInteger(i.qty)
+      )
+    )) return false;
+    return true;
+  });
+}
+
+async function chat(tunnelUrl, body) {
+  const response = await fetch(`${tunnelUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  const data = await response.json();
+  return data.choices[0].message;
+}
+
+function finishTurn(result, thought) {
+  result.playerUpdates = isPlainObject(result.playerUpdates) ? result.playerUpdates : undefined;
+  if (thought && thought.trim()) result.thought = thought.trim();
+  return result;
+}
+
 export async function generateTurn(roomState, peers, presence, commandsBatch) {
   const tunnelUrl = roomState.tunnelUrl || DEFAULT_TUNNEL_URL;
   const maxTokens = roomState.maxTokensTurn || 1024;
-  
+  const thinkingBudget = roomState.maxThinkingTokens || DEFAULT_THINKING_BUDGET;
+
   let attempts = 0;
   const maxAttempts = 2;
   while (attempts < maxAttempts) {
-    const messages = buildContextMessages(roomState, peers, presence, commandsBatch, attempts > 0);
+    const baseMessages = buildContextMessages(roomState, peers, presence, commandsBatch);
     attempts++;
     try {
-      const response = await fetch(`${tunnelUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: messages,
-          max_tokens: maxTokens,
-          temperature: Math.min(0.6 + (attempts * 0.1), 1.00),
-          min_p: 0.05,
-          top_p: 0.98,
-          top_k: 100,
-          repetition_penalty: 1.10,
-          reasoning_effort: "high",
-          encapsulate_thinking: true,
-          response_format: {
-            type: "json_schema",
-            json_schema: {
-              name: "gm_turn_response",
-              strict: false,
-              schema: {
-                type: "object",
-                additionalProperties: false,
-                required: ["narrative"],
-                properties: {
-                  narrative: {
-                    type: "string",
-                    description: "Exactly 5 sentences of narrative prose resolving the action."
-                  },
-                  playerUpdates: {
-                    type: ["object", "null"],
-                    description: "Map of client IDs to their status, inventory, and location state.",
-                    additionalProperties: {
-                      type: "object",
-                      additionalProperties: false,
-                      properties: {
-                        hpDelta: { type: ["integer", "null"] },
-                        location: { type: ["string", "null"] },
-                        statsDelta: {
-                          type: ["object", "null"],
-                          additionalProperties: false,
-                          properties: {
-                            str: { type: ["integer", "null"] },
-                            int: { type: ["integer", "null"] },
-                            dex: { type: ["integer", "null"] },
-                            cha: { type: ["integer", "null"] }
-                          }
-                        },
-                        inventoryAdds: {
-                          type: ["object", "null"],
-                          additionalProperties: {
-                            type: "object",
-                            additionalProperties: false,
-                            required: ["name", "qty"],
-                            properties: {
-                              name: { type: "string" },
-                              qty: { type: "integer" }
-                            }
-                          }
-                        },
-                        inventoryRemoves: {
-                          type: ["object", "null"],
-                          additionalProperties: {
-                            type: "object",
-                            additionalProperties: false,
-                            required: ["qty"],
-                            properties: {
-                              qty: { type: "integer" }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        })
+      //pass 1
+      const msg1 = await chat(tunnelUrl, {
+        messages: appendToLastUser(baseMessages, OUTPUT_FORMAT_HELP),
+        max_tokens: maxTokens + thinkingBudget,
+        temperature: Math.min(0.6 + (attempts * 0.1), 1.00),
+        ...SAMPLERS,
+        reasoning_effort: "high",
+        encapsulate_thinking: true
       });
 
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
-      const message = data.choices[0].message;
-      let content = message.content || "";
-      const thought = message.reasoning_content || "";
-      
-      const jsonStart = content.indexOf('{');
-      const jsonEnd = content.lastIndexOf('}');
-      let result;
-      if (jsonStart !== -1) {
-        const jsonCandidate = jsonEnd !== -1 ? content.substring(jsonStart, jsonEnd + 1) : content.substring(jsonStart);
-        result = JSON.parse(jsonCandidate);
-      } else {
-        result = JSON.parse(content);
+      const first = splitThinking(msg1.content, msg1.reasoning_content);
+      const firstResult = extractJson(first.content);
+
+      if (!ALWAYS_CONSTRAIN_PASS && validateTurn(firstResult)) {
+        return finishTurn(firstResult, first.thought);
       }
-      
-      if (!result.narrative || typeof result.narrative !== 'string') throw new Error("Missing narrative.");
-      result.playerUpdates = result.playerUpdates && typeof result.playerUpdates === "object" ? result.playerUpdates : undefined;
-      
-      if (thought.trim()) {
-      result.thought = thought.trim();
-      }
-      return result;
+
+      console.warn(`AI Turn Gen Attempt ${attempts}: pass 1 output shit, running pass 2.`);
+
+      //pass 2
+      const reasoningTail = first.thought.slice(-2500);
+      const draft = first.content.slice(0, 4000);
+      const formatPrompt = `
+
+## Final Step: Format Your Resolution
+Below are your own notes from resolving this tick. Do NOT re-decide anything or change the outcome. Only convert it into the required JSON object.
+Use the exact ACTOR ID values from the actions above as the keys of playerUpdates.
+
+### Your reasoning (end of it)
+${reasoningTail || "(none)"}
+
+### Your draft answer
+${draft || "(none)"}`;
+
+      const msg2 = await chat(tunnelUrl, {
+        messages: appendToLastUser(baseMessages, formatPrompt),
+        max_tokens: maxTokens,
+        temperature: 0.3,
+        ...SAMPLERS,
+        reasoning_effort: "none",
+        response_format: {
+          type: "json_schema",
+          json_schema: GM_TURN_SCHEMA
+        }
+      });
+
+      const second = splitThinking(msg2.content, msg2.reasoning_content);
+      const secondResult = extractJson(second.content);
+      if (!validateTurn(secondResult)) throw new Error("Pass 2 did not produce a valid turn.");
+
+      // Keep the thinking from pass 1 so it still shows up in the UI
+      return finishTurn(secondResult, first.thought || second.thought);
     } catch (e) {
       console.error(`AI Turn Gen Attempt ${attempts} failed:`, e);
       if (attempts === maxAttempts) {
