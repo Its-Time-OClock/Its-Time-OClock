@@ -132,7 +132,7 @@ export async function generateTurn(roomState, peers, presence, commandsBatch) {
           top_p: 0.98,
           top_k: 100,
           repetition_penalty: 1.10,
-          reasoning_effort: "medium",
+          reasoning_effort: "high",
           encapsulate_thinking: true,
           response_format: {
             type: "json_schema",
